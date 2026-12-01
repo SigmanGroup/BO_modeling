@@ -3423,11 +3423,11 @@ def export_diagnostics(path,dummy=None,dummy_fold=None,learning=None,permutation
     path=Path(path)
     if not path.exists():return
     with pd.ExcelWriter(path,engine='openpyxl',mode='a',if_sheet_exists='replace') as w:
-        if dummy is not None:pd.DataFrame([{'Model':'Dummy',**dummy}]).to_excel(w,'Diagnostic_Dummy',index=False)
-        if dummy_fold is not None:dummy_fold.to_excel(w,'Dummy_outer_predictions',index=False)
-        if learning is not None:learning.to_excel(w,'Diagnostic_learning_curve',index=False)
+        if dummy is not None:pd.DataFrame([{'Model':'Dummy',**dummy}]).to_excel(w,sheet_name='Diagnostic_Dummy',index=False)
+        if dummy_fold is not None:dummy_fold.to_excel(w,sheet_name='Dummy_outer_predictions',index=False)
+        if learning is not None:learning.to_excel(w,sheet_name='Diagnostic_learning_curve',index=False)
         if permutation is not None:
-            pd.DataFrame({'Permuted_score':permutation['permutations']}).to_excel(w,'Diagnostic_permutations',index=False)
-            pd.DataFrame([{k:v for k,v in permutation.items() if k!='permutations'}]).to_excel(w,'Permutation_summary',index=False)
+            pd.DataFrame({'Permuted_score':permutation['permutations']}).to_excel(w,sheet_name='Diagnostic_permutations',index=False)
+            pd.DataFrame([{k:v for k,v in permutation.items() if k!='permutations'}]).to_excel(w,sheet_name='Permutation_summary',index=False)
         if config is not None:
-            pd.DataFrame([{'parameter':k,'value':str(v)} for k,v in config.items()]).to_excel(w,'Diagnostic_configuration',index=False)
+            pd.DataFrame([{'parameter':k,'value':str(v)} for k,v in config.items()]).to_excel(w,sheet_name='Diagnostic_configuration',index=False)

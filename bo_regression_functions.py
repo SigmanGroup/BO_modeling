@@ -3,10 +3,14 @@
 
 """Nested cross-validation regression workflow with Optuna.
 
-This module contains the complete regression workflow used in bo_regression (.ipynb or .py).
-It deliberately keeps feature filtering, scaling, feature selection, 
+This module contains the complete regression workflow used in
+bo_regression (.ipynb or .py).
+It deliberately keeps feature filtering, scaling, feature selection,
 hyperparameter optimization and model fitting inside each cross-validation
 training fold to avoid data leakage.
+
+Additional predictive-performance diagnostics include Dummy baseline
+comparison, target permutation tests, and learning curves.
 
 Search for the section banners beginning with ``###`` to jump directly to:
 1. Data loading and validation
@@ -21,6 +25,7 @@ Search for the section banners beginning with ``###`` to jump directly to:
 10. External-test and virtual-screening utilities
 11. Ensemble SHAP interpretation
 12. Descriptor exploration plots
+13. Predictive-performance diagnostics
 """
 
 from __future__ import annotations

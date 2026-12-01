@@ -4,10 +4,13 @@
 """Nested cross-validation classification workflow with Optuna.
 
 This module contains the complete classification workflow used in
-bo_classification (.ipynb or .py). It deliberately keeps feature filtering,
-scaling, feature selection, class-threshold optimization, hyperparameter
-optimization and model fitting inside each cross-validation training fold to
-avoid data leakage.
+bo_classification (.ipynb or .py).
+It deliberately keeps feature filtering, scaling, feature selection,
+class-threshold optimization, hyperparameter optimization and model
+fitting inside each cross-validation training fold to avoid data leakage.
+
+Additional predictive-performance diagnostics include Dummy baseline
+comparison, target permutation tests, and learning curves.
 
 Search for the section banners beginning with ``###`` to jump directly to:
 1. Data loading and validation
@@ -22,6 +25,7 @@ Search for the section banners beginning with ``###`` to jump directly to:
 10. External-test and virtual-screening utilities
 11. Ensemble SHAP interpretation
 12. Descriptor exploration plots
+13. Predictive-performance diagnostics
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 Created by: Pauline Bianchi (May 1, 2026)  
 Edited by: Samantha Sloane and Pauline Bianchi  
 Last update: December 1, 2026  
-Sigman Lab, University of Utah, Version 1.0
+Sigman Lab, University of Utah, Version 2.0
 
 This repository contains two parallel data science workflows for chemical datasets:
 

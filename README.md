@@ -2,8 +2,8 @@
 
 Created by: Pauline Bianchi (May 1, 2026)  
 Edited by: Samantha Sloane and Pauline Bianchi  
-Last update: November 6, 2026  
-Sigman Lab, University of Utah, Version 1.1
+Last update: December 1, 2026  
+Sigman Lab, University of Utah, Version 1.0
 
 This repository contains two parallel data science workflows for chemical datasets:
 
@@ -12,7 +12,7 @@ This repository contains two parallel data science workflows for chemical datase
 
 Both workflows use repeated nested cross-validation, Bayesian hyperparameter optimization with Optuna, leakage-safe feature filtering, feature selection, model comparison, out-of-fold evaluation, full-training ensemble refitting, descriptor exploration, optional SHAP interpretation, virtual screening, and external validation.
 
-The classification workflow additionally optimizes the thresholds used to convert a continuous response into ordered classes.
+The classification workflow additionally optimizes the thresholds used to convert a continuous response into ordered classes. Both workflows include optional predictive-performance diagnostics: dummy baselines, target permutation controls, and learning curves.
 
 ---
 
@@ -37,7 +37,7 @@ The classification workflow additionally optimizes the thresholds used to conver
 - `bo_regression_functions.py` contains the reusable regression functions.
 - `bo_classification_functions.py` contains the reusable classification functions.
 
-Each module is organized into 12 main sections covering data loading, preprocessing, nested cross-validation, result aggregation, plotting, external prediction, SHAP, and descriptor exploration.
+Each module is organized into 13 main sections covering data loading, preprocessing, nested cross-validation, result aggregation, plotting, external prediction, SHAP, descriptor exploration, and predictive-performance diagnostics.
 
 ### Notebook interfaces
 
@@ -51,7 +51,7 @@ The notebooks provide an interactive interface for configuration, training, plot
 - `bo_regression.py`
 - `bo_classification.py`
 
-The scripts call the same workflow functions as the notebooks and are designed for non-interactive execution on local workstations or high-performance computing clusters.
+The scripts call the same workflow functions as the notebooks, but are designed for non-interactive execution on a high-performance computing cluster.
 
 ### SLURM examples
 
@@ -75,26 +75,7 @@ The environment uses a Python 3.11 / NumPy 1.26-compatible stack for scikit-lear
 
 ---
 
-## 3. Quick start
-
-Create and activate the environment:
-
-```bash
-conda env create -f bo_env.yml
-conda activate bo_env
-```
-
-Then either:
-
-- open `bo_regression.ipynb` or `bo_classification.ipynb` for interactive use; or
-- run `bo_regression.py` or `bo_classification.py` from the command line.
-
-For a first test, use the supplied example dataset with a small number of folds and Optuna trials. Results are written to the directory specified by `results_dir` in the notebooks or `--results-dir` from the command line.
-
----
-
-## 4. Core methodology
-
+## 3. Core methodology
 
 Both workflows follow the same general architecture:
 
@@ -121,8 +102,6 @@ The workflows retain two distinct ensemble objects:
 
 This separation prevents the full-training refit from being confused with unbiased out-of-fold evaluation.
 
-Optionally, the one-standard-error rule can select the smallest feature set whose mean inner-validation score is within one standard error of the best candidate.
-
 ### Selection of the `best` model
 
 The model selected through `best` follows the value of `optimize_metric`.
@@ -144,7 +123,7 @@ The same criterion is therefore used consistently for Optuna optimization and fi
 
 ---
 
-## 5. Workflows
+## 4. Workflows
 
 ### 4.1. Regression
 
@@ -222,11 +201,23 @@ This avoids using outer validation observations to define class boundaries.
 
 Each final full-training ensemble member retains the threshold configuration selected in its corresponding outer fold while its pipeline is refitted on the complete training dataset.
 
+### 4.3. Predictive-performance diagnostics
+
+These optional diagnostics are integrated into the main workflow and do not modify the ranking of the trained models.
+
+**Dummy baseline.** A `DummyRegressor(strategy="mean")` or `DummyClassifier(strategy="prior")` is fitted on each original outer training fold and evaluated on its corresponding validation fold. The regression baseline predicts the training-target mean; the classification baseline uses the class frequencies defined by the selected model's fold-specific thresholds. Predictions are aggregated per sample using the out-of-fold convention of the workflow. The dummy reference is included in the model-comparison plots when enabled. With fold-dependent class thresholds, the classification reference is conditional on the selected model's thresholds and should not be interpreted as a universal chance score.
+
+**Target permutation control.** The continuous response is shuffled and the selected model family is refitted through nested cross-validation, including feature selection, hyperparameter optimization and classification-threshold selection. The original outer split indices are retained. The observed score is compared with the permutation distribution, and an empirical tail probability is exported. This diagnostic is conditional on the selected model family; it does not correct for selecting the best model from several families. Unrestricted target shuffling requires exchangeable observations. Grouped or predefined splits are not supported by this control, and target-dependent split strategies require care when interpreting the fixed-split null distribution.
+
+**Learning curves.** Each selected outer-fold pipeline is refitted on increasing fractions of its outer training set (20%, 40%, 60%, 80%, and 100% by default) and evaluated on the same untouched outer validation set. Hyperparameters and classification thresholds are held fixed after selection. The training and validation curves report the mean and standard deviation of the available fold scores. Requested fractions are retained even if fitting fails; failed fits have an explicit status in the exported table rather than an imputed score. Small datasets can yield repeated effective training sizes or unstable scores. These are post-selection diagnostics, not independent estimates of the performance of a workflow that is retuned at each training size.
+
+Regression learning curves report R² and RMSE; classification curves report balanced accuracy and macro F1. When the dummy baseline is enabled, dashed lines indicate R² = 0, balanced-accuracy chance level (1 / number of classes), or the full-training outer-CV dummy score for RMSE and macro F1. The latter are aggregate out-of-fold reference scores, not dummy scores recalculated at each fraction, and are not identical to a mean of fold-level metrics. All diagnostic figures use the main workflow's plotting settings.
+
 ---
 
-## 6. Use
+## 5. Use
 
-### 6.1. Notebooks
+### 5.1. Notebooks
 
 Open one of the following:
 
@@ -248,16 +239,26 @@ Typical parameters include:
 - Scoring metric for the optimization;
 - feature-selection bounds;
 - correlation threshold;
-- RFE step size (`rfe_step`): values between 0 and 1 remove a fraction of the remaining features per step, while values of 1 or greater are treated as an integer number of features;
-- parallel outer folds (`n_jobs`);
-- optional one-standard-error selection (`one_se`);
-- numerical precision (`round_digits`);
 - output directory;
-- plotting and SHAP options.
+- plotting and SHAP options;
+- optional predictive-performance diagnostics.
 
-### 6.2. Command-line execution
+The diagnostic settings are part of the main notebook configuration:
 
-The runner and function module must be in the same directory:
+```python
+plot_baseline = True
+plot_permutation_baseline = False
+plot_learning_curve = True
+n_permutations = 50
+learning_fractions = (0.2, 0.4, 0.6, 0.8, 1.0)
+diagnostic_model = "best"
+```
+
+`diagnostic_model` can also be set to a specific trained model name. Target permutation is disabled by default in the notebooks because each permutation requires a nested-CV run. Enable the model-comparison plots to display the dummy reference in them.
+
+### 5.2. Command-line execution
+
+The runner and its function module must be in the same directory (or importable through `PYTHONPATH`):
 
 ```text
 bo_regression.py
@@ -272,6 +273,19 @@ bo_classification_functions.py
 ```
 
 The command blocks below are example configurations rather than a statement of every runner default. Adjust model lists, cross-validation settings, and optional analyses for the intended run.
+
+The diagnostic options are available for both runners:
+
+| Option | Description |
+| --- | --- |
+| `--plot-baseline` | Compute the dummy reference; include it in model-comparison plots when `--plot-model-comparisons` is enabled. |
+| `--plot-learning-curve` | Generate training and validation learning curves. |
+| `--plot-permutation-baseline` | Run the target permutation control. |
+| `--n-permutations 50` | Number of shuffled-target runs. |
+| `--learning-fractions 0.2 0.4 0.6 0.8 1.0` | Fractions of each outer training fold. |
+| `--diagnostic-model best` | Model family used for the diagnostics (`best` or a trained model name). |
+
+Unlike the notebook configuration, the CLI diagnostic flags are opt-in.
 
 #### Recommended regression example
 
@@ -289,10 +303,6 @@ python bo_regression.py \
     --inner-cv-splits 2 \
     --inner-cv-repeats 2 \
     --n-trials 5 \
-    --n-jobs 1 \
-    --rfe-step 0.1 \
-    --one-se \
-    --round-digits 15 \
     --outer-split-strategy random \
     --inner-split-strategy random \
     --min-features 4 \
@@ -308,6 +318,8 @@ python bo_regression.py \
     --plot-split-distribution \
     --split-distribution-density \
     --plot-model-comparisons \
+    --plot-baseline \
+    --plot-learning-curve \
     --plot-train-test-gap \
     --plot-full-training-ensemble \
     --figure-format svg \
@@ -335,10 +347,6 @@ python bo_classification.py \
     --inner-cv-splits 2 \
     --inner-cv-repeats 2 \
     --n-trials 5 \
-    --n-jobs 1 \
-    --rfe-step 0.1 \
-    --one-se \
-    --round-digits 15 \
     --outer-split-strategy random \
     --inner-split-strategy random \
     --min-features 4 \
@@ -354,6 +362,8 @@ python bo_classification.py \
     --plot-split-distribution \
     --split-distribution-density \
     --plot-model-comparisons \
+    --plot-baseline \
+    --plot-learning-curve \
     --plot-train-test-gap \
     --plot-oof-feature-maps \
     --oof-feature-map-models best \
@@ -366,7 +376,7 @@ python bo_classification.py \
 
 Confusion matrices and threshold-distribution plots are optional in the classification runner and can be enabled with `--plot-confusion-matrix` and `--plot-thresholds`, respectively.
 
-### 6.3. SLURM execution
+### 5.3. SLURM execution
 
 Adapt the paths and cluster directives in the provided templates, then submit with:
 
@@ -379,29 +389,33 @@ The SLURM files do not need to list every parser option. Options that are omitte
 
 ---
 
-## 7. Outputs
+## 6. Outputs
 
 Depending on the enabled options, each run can generate Excel workbooks containing:
 
 - configuration;
 - summary metrics;
 - fold-level metrics;
-- out-of-fold predictions, including per-sample prediction standard deviation for repeated regression OOF predictions;
-- full-training ensemble predictions, including per-sample prediction standard deviation for regression;
+- out-of-fold predictions;
+- full-training ensemble predictions;
 - optimized hyperparameters;
 - selected features;
 - feature-selection frequencies;
 - split assignments;
 - threshold summaries for classification;
-- external predictions, including regression ensemble prediction uncertainty when enabled;
-- SHAP values and global importance.
+- external predictions;
+- SHAP values and global importance;
+- dummy metrics and outer-fold predictions (`Diagnostic_Dummy`, `Dummy_outer_predictions`);
+- learning-curve fold scores, actual training sizes and fit status (`Diagnostic_learning_curve`);
+- shuffled-target scores and empirical tail probability (`Diagnostic_permutations`, `Permutation_summary`);
+- diagnostic settings (`Diagnostic_configuration`).
 
 Figures may include:
 
 - response-variable distributions;
 - correlation heatmaps;
 - target split distributions;
-- regression parity plots with per-point ±1 SD uncertainty and 95% confidence bands around the regression fit;
+- parity plots;
 - model comparisons;
 - train-validation gaps;
 - full-training ensemble parity plots;
@@ -410,14 +424,17 @@ Figures may include:
 - feature-pair plots;
 - confusion matrices;
 - threshold stability plots;
-- classification feature maps showing class thresholds on the response axis and corresponding feature thresholds on the descriptor axis;
-- SHAP beeswarm and importance plots.
+- classification feature maps;
+- SHAP beeswarm and importance plots;
+- model-comparison plots including the dummy baseline;
+- training and validation learning curves with reference lines;
+- target-permutation score distributions with the observed score.
 
 ---
 
-## 8. Specifications
+## 7. Specifications
 
-### 8.1. Reproducibility
+### 7.1. Reproducibility
 
 Random seeds are controlled through:
 
@@ -425,7 +442,7 @@ Random seeds are controlled through:
 --random-state 42
 ```
 
-Optuna uses seeded TPE samplers. Numerical inputs are rounded to a fixed number of decimal places before modeling (`round_digits`, default: 15) to reduce sensitivity to platform-dependent last-digit differences. Outer folds can be parallelized with `n_jobs`; Optuna trials remain sequential.
+Optuna uses seeded TPE samplers.
 
 Exact results may still depend on:
 
@@ -434,11 +451,7 @@ Exact results may still depend on:
 - cluster hardware;
 - the internal behavior of multithreaded numerical libraries.
 
-#### Small datasets
-
-Small datasets are particularly sensitive to small numerical differences and to the exact cross-validation split. For datasets with fewer than approximately 20 observations, it is recommended to use at least 5 outer repeats to assess the stability of the reported performance and predictions. Repeated inner cross-validation is also important for model and feature-selection stability: at least 2 inner repeats are recommended when the dataset size permits it. Increasing the number of Optuna trials is not a substitute for repeated outer validation: on very small datasets, a larger hyperparameter search can increase the risk of overfitting the inner cross-validation splits.
-
-### 8.2. Data requirements
+### 7.2. Data requirements
 
 The input workbook must contain:
 
@@ -453,16 +466,6 @@ For external and screening datasets, all training descriptor columns must be pre
 
 ---
 
-## 9. License
+## 8. License
 
 The code in this repository is licensed under the MIT License. You are free to use, modify, and distribute the code under the terms of this license.
-
-Copyright (c) 2026 Sigman Lab, University of Utah
-
----
-
-## 10. Citation and contact
-
-If you use or adapt these workflows, please cite the repository and the associated publication when available.
-
-For questions, bug reports, or reproducibility issues, please use the repository issue tracker.

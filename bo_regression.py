@@ -21,6 +21,8 @@ import optuna
 import pandas as pd
 from sklearn.exceptions import ConvergenceWarning
 
+from bo_regression_functions import (dummy_reference, comparison_with_dummy, learning_curve, plot_learning, permutation_control, plot_permutations, export_diagnostics)
+
 from bo_regression_functions import (
     combine_training_and_external_predictions,
     compute_ensemble_shap,
@@ -63,7 +65,7 @@ def parse_args():
     parser.add_argument("--metadata-columns", nargs="*", default=[])
     parser.add_argument("--id-columns", nargs="*", default=[])
     parser.add_argument("--drop-columns", nargs="*", default=[])
-    parser.add_argument("--results-dir", default="regression_results")
+    parser.add_argument("--results-dir", default="regression_integrated_results")
     parser.add_argument("--output-prefix", default=None)
     parser.add_argument("--outer-n-splits", type=int, default=3)
     parser.add_argument("--outer-n-repeats", type=int, default=3)
@@ -160,6 +162,12 @@ def parse_args():
         default="svg",
     )
     parser.add_argument("--figure-dpi", type=int, default=300)
+    parser.add_argument("--plot-baseline",action="store_true",help="Add Dummy to standard metric comparison plots")
+    parser.add_argument("--plot-permutation-baseline",action="store_true",help="Full nested-CV y-shuffling")
+    parser.add_argument("--plot-learning-curve",action="store_true",help="Post-selection learning curves")
+    parser.add_argument("--n-permutations",type=int,default=50)
+    parser.add_argument("--learning-fractions",nargs="+",type=float,default=[0.2,0.4,0.6,0.8,1.0])
+    parser.add_argument("--diagnostic-model",default="best")
     return parser.parse_args()
 
 
@@ -296,6 +304,45 @@ def main() -> None:
         max_test_groups_to_export=3,
     )
 
+    diagnostic_dummy = diagnostic_dummy_folds = diagnostic_learning = diagnostic_permutation = None
+    selected_diagnostic_model = (results["summary_mean"].iloc[0]["Model"]
+                                 if args.diagnostic_model == "best" else args.diagnostic_model)
+    if selected_diagnostic_model not in results["models_dict"]:
+        raise ValueError(f"Model {selected_diagnostic_model!r} not trained")
+    if args.plot_baseline:
+        diagnostic_dummy, diagnostic_dummy_folds, _ = dummy_reference("regression", X, y, results, selected_diagnostic_model)
+        print("Dummy:",diagnostic_dummy,flush=True)
+    if args.plot_learning_curve:
+        diagnostic_learning = learning_curve("regression",X,y,results,selected_diagnostic_model,
+             fractions=args.learning_fractions,seed=args.random_state)
+    if args.plot_permutation_baseline:
+        diagnostic_kwargs = {
+            "outer_n_splits": args.outer_n_splits,
+            "outer_n_repeats": args.outer_n_repeats,
+            "inner_cv_splits": args.inner_cv_splits,
+            "inner_cv_repeats": args.inner_cv_repeats,
+            "min_features": args.min_features,
+            "max_features_cap": args.max_features_cap,
+            "corr_threshold": args.corr_threshold,
+            "n_trials": args.n_trials,
+            "overfit_penalty_weight": args.overfit_penalty_weight,
+            "optimize_metric": args.optimize_metric,
+            "random_state": args.random_state,
+            "outer_split_strategy": args.outer_split_strategy,
+            "inner_split_strategy": args.inner_split_strategy,
+            "split_group_columns": args.split_group_columns,
+            "y_stratify_bins": args.y_stratify_bins,
+            "ks_test_fraction": args.ks_test_fraction,
+            "held_out_groups": args.held_out_groups,
+            "predefined_split_column": args.predefined_split_column,
+            "predefined_train_label": args.predefined_train_label,
+            "export_split_indices": False,
+            "export_test_groups": False,
+            "max_test_groups_to_export": 3,
+        }
+        diagnostic_permutation = permutation_control("regression",X,y,metadata,results,
+            selected_diagnostic_model,diagnostic_kwargs,n_permutations=args.n_permutations,seed=args.random_state)
+
     configuration = vars(args).copy()
     configuration["excel_file"] = str(excel_file)
     configuration["results_dir"] = str(results_dir)
@@ -307,6 +354,12 @@ def main() -> None:
         configuration=configuration,
     )
 
+
+    export_diagnostics(results_dir / f"ML_results_{output_prefix}.xlsx",
+        dummy=diagnostic_dummy,dummy_fold=diagnostic_dummy_folds,
+        learning=diagnostic_learning,permutation=diagnostic_permutation,
+        config={"diagnostic_model":selected_diagnostic_model,"n_permutations":args.n_permutations,
+                "learning_fractions":args.learning_fractions})
     if args.plot_split_distribution:
         plot_target_split_distribution(
             y=y,
@@ -335,7 +388,7 @@ def main() -> None:
     if args.plot_model_comparisons:
         for metric in ["R2", "MAE", "RMSE"]:
             plot_model_metric_comparison(
-                results=results,
+                results=(comparison_with_dummy("regression",results,diagnostic_dummy) if args.plot_baseline else results),
                 results_dir=results_dir,
                 output_prefix=output_prefix,
                 metric=metric,
@@ -595,6 +648,16 @@ def main() -> None:
                 plot_settings=plot_settings,
                 training_reference="full_dataset",
             )
+
+    if args.plot_learning_curve and diagnostic_learning is not None:
+        plot_learning(diagnostic_learning,"regression",["r2","rmse"],results_dir,output_prefix,
+                      ext=args.figure_format,save=True,show=False,
+                      baseline_metrics=diagnostic_dummy if args.plot_baseline else None,
+                      n_classes=args.n_classes if hasattr(args,"n_classes") else 2, plot_settings=plot_settings)
+    if args.plot_permutation_baseline and diagnostic_permutation is not None:
+        plot_permutations(diagnostic_permutation["observed"],diagnostic_permutation["permutations"],
+            diagnostic_permutation["metric"],results_dir / f"permutation_{output_prefix}.{args.figure_format}",
+            save=True,show=False,plot_settings=plot_settings)
 
     print(f"Completed. Results saved in: {results_dir}", flush=True)
 

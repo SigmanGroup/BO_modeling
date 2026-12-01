@@ -1018,6 +1018,7 @@ def run_nested_regression(
     export_split_indices: bool = False,
     export_test_groups: bool = False,
     max_test_groups_to_export: int = 50,
+    outer_splits_override=None,
 ) -> dict[str, Any]:
     """Run nested CV with configurable outer and inner split strategies."""
     max_features_cap=min(max_features_cap,X.shape[1])
@@ -1031,7 +1032,7 @@ def run_nested_regression(
         predefined_labels=metadata[predefined_split_column].reset_index(drop=True)
     # Outer splits estimate generalization performance. Every observation in an
     # outer validation set remains unseen by tuning and fitting for that fold.
-    outer_splits=make_regression_splits(X=X,y=y,n_splits=outer_n_splits,n_repeats=outer_n_repeats,random_state=random_state,strategy=outer_split_strategy,groups=groups,y_stratify_bins=y_stratify_bins,ks_test_fraction=ks_test_fraction,held_out_groups=held_out_groups,predefined_labels=predefined_labels,predefined_train_label=predefined_train_label)
+    outer_splits = (list(outer_splits_override) if outer_splits_override is not None else make_regression_splits(X=X,y=y,n_splits=outer_n_splits,n_repeats=outer_n_repeats,random_state=random_state,strategy=outer_split_strategy,groups=groups,y_stratify_bins=y_stratify_bins,ks_test_fraction=ks_test_fraction,held_out_groups=held_out_groups,predefined_labels=predefined_labels,predefined_train_label=predefined_train_label))
     summary_results=[]; all_predictions=[]; all_params=[]; all_selected_features=[]; split_manifest=[]; split_assignments=[]; models_dict={}
     for fold_number,(train_index,test_index) in enumerate(outer_splits,start=1):
         for sample_index in train_index:
@@ -2812,3 +2813,329 @@ def plot_full_ensemble_parity(
         path=Path(results_dir)/f"full_ensemble_parity_{model_name}_{output_prefix}.{settings['file_format']}"
         _finish_figure(path,save_figures,show_figures,settings); paths.append(path)
     return paths
+
+
+### 13. Predictive-performance diagnostics ###
+from pathlib import Path
+from collections import defaultdict
+import ast
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.base import clone
+from sklearn.dummy import DummyRegressor, DummyClassifier
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error, accuracy_score, balanced_accuracy_score, f1_score, matthews_corrcoef
+from sklearn.model_selection import train_test_split
+
+
+def splits_from_results(results):
+    a=results['split_assignments']
+    return [(sub.loc[sub.Set=='Training','Sample_ID'].to_numpy(dtype=int),sub.loc[sub.Set=='Validation','Sample_ID'].to_numpy(dtype=int)) for _,sub in a.groupby('Fold',sort=True)]
+
+
+def _score(kind,yt,yp):
+    if kind=='regression':
+        return {'r2':float(r2_score(yt,yp)) if len(yt)>1 else np.nan,
+                'rmse':float(np.sqrt(mean_squared_error(yt,yp))),
+                'mae':float(mean_absolute_error(yt,yp))}
+    return {'accuracy':float(accuracy_score(yt,yp)),
+            'balanced_accuracy':float(balanced_accuracy_score(yt,yp)),
+            'f1_macro':float(f1_score(yt,yp,average='macro',zero_division=0)),
+            'mcc':float(matthews_corrcoef(yt,yp))}
+
+
+def _classes(y, thresholds):
+    return np.searchsorted(np.asarray(thresholds,float),np.asarray(y,float),side='left')
+
+
+def _thresholds_for_fold(results,fold,model):
+    sub=results['predictions_all']
+    val=sub[(sub['Fold']==fold)&(sub['Model']==model)]
+    if val.empty: raise ValueError(f'No classification thresholds for {model} fold {fold}')
+    return [float(t.strip()) for t in str(val.iloc[0]['Thresholds']).split(',') if t.strip()]
+
+
+def dummy_reference(kind,X,y,results,model):
+    """Dummy on the exact original outer splits; classification uses fold-specific thresholds."""
+    rows=[]
+    for fold,(tr,te) in enumerate(splits_from_results(results),1):
+        if kind=='regression':
+            yt=np.asarray(y.iloc[tr],dtype=float); yv=np.asarray(y.iloc[te],dtype=float)
+            dummy=DummyRegressor(strategy='mean')
+        else:
+            boundaries=_thresholds_for_fold(results,fold,model)
+            yt=_classes(y.iloc[tr],boundaries); yv=_classes(y.iloc[te],boundaries)
+            dummy=DummyClassifier(strategy='prior')
+        dummy.fit(X.iloc[tr],yt)
+        pred=dummy.predict(X.iloc[te])
+        for ix,true,predicted in zip(te,yv,pred):
+            rows.append({'Fold':fold,'Sample_ID':int(ix),'True':float(true),'Predicted':float(predicted)})
+    raw=pd.DataFrame(rows)
+    if kind=='regression':
+        avg=raw.groupby('Sample_ID',as_index=False)[['True','Predicted']].mean()
+    else:
+        # For classification the workflow averages class probabilities over folds.
+        # DummyClassifier predicts class priors, not only majority-vote labels.
+        prob_rows=[]
+        for fold,(tr,te) in enumerate(splits_from_results(results),1):
+            bounds=_thresholds_for_fold(results,fold,model)
+            labels=_classes(y.iloc[tr],bounds)
+            priors=np.bincount(labels,minlength=len(bounds)+1)/len(labels)
+            for ix in te: prob_rows.append({'Sample_ID':int(ix),'Probs':priors})
+        group=defaultdict(list)
+        for r in prob_rows:group[r['Sample_ID']].append(r['Probs'])
+        avg_rows=[]
+        for ix, vals in group.items():
+            p=np.mean(vals,axis=0)
+            # Same convention as workflow: majority vote of the fold-dependent reference classes.
+            cl=raw[raw.Sample_ID==ix]['True'].astype(int).to_numpy()
+            true=int(np.bincount(cl).argmax())
+            avg_rows.append({'Sample_ID':ix,'True':true,'Predicted':int(np.argmax(p))})
+        avg=pd.DataFrame(avg_rows)
+    return _score(kind,avg["True"],avg["Predicted"]),raw,avg
+
+
+def comparison_with_dummy(kind,results,dummy_metrics):
+    """Return a non-mutating plotting view. Does not affect model selection."""
+    summary=results['summary_mean'].copy()
+    if kind=='regression':
+        row={'Model':'Dummy','R2_mean_oof_prediction_per_sample':dummy_metrics['r2'],
+             'RMSE_mean_oof_prediction_per_sample':dummy_metrics['rmse'],
+             'MAE_mean_oof_prediction_per_sample':dummy_metrics['mae']}
+    else:
+        row={'Model':'Dummy',**{f'{m}_mean_prediction':v for m,v in dummy_metrics.items()}}
+    view=dict(results)
+    view['summary_mean']=pd.concat([summary,pd.DataFrame([row])],ignore_index=True)
+    return view
+
+
+def _figure_style(plot_settings=None):
+    """Use the parent BO_modeling plot_settings as the sole style source.
+
+    The diagnostic plots must not silently substitute independent colours,
+    fonts or dimensions if the parent workflow forgot to pass its settings.
+    """
+    required = (
+        "bar_figure_size", "font_size", "title_size", "label_size",
+        "tick_size", "legend_size", "line_width", "dpi", "show_grid",
+        "grid_alpha", "training_color", "validation_color",
+        "reference_line_color", "bar_color", "bar_edge_color",
+    )
+    if plot_settings is None:
+        raise ValueError("Pass BO_modeling's existing plot_settings to the diagnostic plotting function.")
+    missing = [key for key in required if key not in plot_settings]
+    if missing:
+        raise KeyError(f"Incomplete BO_modeling plot_settings: {missing}")
+    return plot_settings
+
+
+def plot_permutations(estimate, shuffled, metric, outpath, save=True, show=False,
+                      plot_settings=None):
+    settings = _figure_style(plot_settings)
+    fig, ax = plt.subplots(figsize=settings['bar_figure_size'])
+    ax.hist(shuffled, bins=min(20, max(4, len(shuffled)//3)),
+            color=settings['bar_color'], edgecolor=settings['bar_edge_color'],
+            linewidth=settings['line_width'])
+    ax.axvline(estimate, color=settings['validation_color'],
+               lw=settings['line_width'], label='Observed')
+    ax.set_xlabel(f'{metric.replace("_", " ")} (out-of-fold)', fontsize=settings['label_size'])
+    ax.set_ylabel('Count', fontsize=settings['label_size'])
+    ax.set_title('Target permutation control', fontsize=settings['title_size'])
+    ax.tick_params(labelsize=settings['tick_size'])
+    ax.legend(frameon=False, fontsize=settings['legend_size'])
+    if settings['show_grid']:
+        ax.grid(alpha=settings['grid_alpha'])
+    fig.tight_layout()
+    if save: fig.savefig(outpath, dpi=settings['dpi'])
+    if show: plt.show()
+    plt.close(fig)
+
+
+def plot_learning(table, kind, metrics, outdir, prefix, ext='svg', save=True, show=False,
+                  baseline_metrics=None, n_classes=2, plot_settings=None):
+    """Plot learning curves in the *same style* as the original BO_modeling figures.
+
+    Preserve the measured means and standard deviations. Reference lines are
+    theoretical for r2/balanced accuracy and the full-training outer-fold Dummy
+    for other scores. No axis clipping or data manipulation.
+    """
+    settings = _figure_style(plot_settings)
+    labels = {'r2': r'$R^2$', 'rmse': 'rmse', 'mae': 'mae',
+              'f1_macro': 'f1 macro', 'balanced_accuracy': 'balanced accuracy',
+              'mcc': 'mcc', 'accuracy': 'accuracy'}
+    for metric in metrics:
+        fig, ax = plt.subplots(figsize=settings['bar_figure_size'])
+        for partition, color in [('Training', settings['training_color']),
+                                 ('Validation', settings['validation_color'])]:
+            sub = table[(table.Partition == partition) & (table.Status == 'ok')]
+            if metric not in sub: continue
+            stats = sub.groupby('Fraction')[metric].agg(['mean', 'std']).dropna(subset=['mean'])
+            if stats.empty: continue
+            ax.errorbar(stats.index.to_numpy()*100, stats['mean'].to_numpy(),
+                        yerr=stats['std'].fillna(0).to_numpy(),
+                        label=partition, marker='o', markersize=4,
+                        color=color, capsize=2, linewidth=settings['line_width'])
+        reference = None
+        if baseline_metrics is not None:
+            if kind == 'regression' and metric == 'r2':
+                reference, reference_label = 0.0, r'$R^2 = 0$ (reference)'
+            elif kind == 'classification' and metric == 'balanced_accuracy':
+                reference, reference_label = 1.0/int(n_classes), f'chance (1/{int(n_classes)})'
+            else:
+                reference = baseline_metrics.get(metric)
+                reference_label = 'dummy baseline'
+        if reference is not None and np.isfinite(reference):
+            ax.axhline(float(reference), color=settings['reference_line_color'],
+                       linestyle='--', linewidth=settings['line_width'], label=reference_label)
+        requested = sorted(table['Fraction'].dropna().unique() * 100)
+        ax.set_xticks(requested)
+        # No fictitious performance is plotted for failed fits; statuses are
+        # retained for each requested fraction in the exported diagnostic table.
+        if requested:
+            ax.set_xlim(min(requested) - 3, max(requested) + 3)
+        ax.set_xlabel('Outer-training fraction (%)', fontsize=settings['label_size'])
+        ax.set_ylabel(labels.get(metric, metric.replace('_',' ')), fontsize=settings['label_size'])
+        ax.set_title('Learning curve – '+labels.get(metric, metric.replace('_',' ')),
+                     fontsize=settings['title_size'])
+        ax.tick_params(labelsize=settings['tick_size'])
+        if settings['show_grid']:
+            ax.grid(alpha=settings['grid_alpha'])
+        ax.legend(frameon=False, fontsize=settings['legend_size'])
+        fig.tight_layout()
+        if save: fig.savefig(Path(outdir)/f'learning_curve_{metric}_{prefix}.{ext}', dpi=settings['dpi'])
+        if show: plt.show()
+        plt.close(fig)
+
+
+def _class_aware_order(indices, labels, seed):
+    """One nested random order, covering every class as early as possible.
+
+    Select class representatives first, then greedily balance counts relative to
+    full outer-training class proportions. No samples are duplicated.
+    """
+    indices = np.asarray(indices, dtype=int)
+    labels = np.asarray(labels, dtype=int)
+    rng = np.random.default_rng(seed)
+    classes, inverse, counts = np.unique(labels, return_inverse=True,
+                                         return_counts=True)
+    buckets = [rng.permutation(indices[inverse == j]).tolist()
+               for j in range(len(classes))]
+    selected = np.zeros(len(classes), dtype=int)
+    order = []
+    # The minimum attainable training size may be below the number of classes.
+    for j in rng.permutation(len(classes)):
+        order.append(buckets[j].pop())
+        selected[j] += 1
+    while len(order) < len(indices):
+        # Choose a class with remaining samples whose share is most underfilled.
+        eligible = [j for j, bucket in enumerate(buckets) if bucket]
+        next_size = len(order) + 1
+        j = max(eligible, key=lambda k: (next_size * counts[k] / len(indices) - selected[k],
+                                        -selected[k], -k))
+        order.append(buckets[j].pop())
+        selected[j] += 1
+    return np.asarray(order, dtype=int)
+
+
+def learning_curve(kind, X, y, results, model,
+                   fractions=(.2, .4, .6, .8, 1.), seed=42):
+    """Refit an outer-fold-selected pipeline at all *requested* training fractions.
+
+    For classification draw nested, class-aware subsets. Never replace or
+    discard a requested fraction. If fitting is mathematically impossible,
+    preserve its explicit status (without fabricating a score). Outer test folds
+    remain untouched; Optuna and class thresholds are not retuned.
+    """
+    members = results['models_dict'][model].models
+    outer = splits_from_results(results)
+    if len(members) != len(outer):
+        raise ValueError('Outer fold pipeline count differs from split manifest')
+    fractions = tuple(float(f) for f in fractions)
+    if any(not 0 < f <= 1 for f in fractions):
+        raise ValueError('Fractions must be in (0,1]')
+    if len(set(fractions)) != len(fractions):
+        raise ValueError('Fractions must be unique')
+    rows = []
+    for fold, ((tr, te), pipeline) in enumerate(zip(outer, members), 1):
+        thresholds = _thresholds_for_fold(results, fold, model) if kind == 'classification' else None
+        full_classes = _classes(y.iloc[tr], thresholds) if thresholds is not None else None
+        if kind == 'classification':
+            ordered = _class_aware_order(tr, full_classes, seed + fold)
+        else:
+            ordered = np.random.default_rng(seed + fold).permutation(tr)
+        yval = (_classes(y.iloc[te], thresholds) if thresholds is not None
+                else np.asarray(y.iloc[te]))
+        for frac in fractions:
+            n_select = max(2, int(round(len(tr) * frac)))
+            n_select = min(n_select, len(tr))
+            tr_sub = tr if frac == 1.0 else ordered[:n_select]
+            ytrain = (_classes(y.iloc[tr_sub], thresholds) if thresholds is not None
+                      else np.asarray(y.iloc[tr_sub]))
+            # A classifier requires at least two distinct training classes;
+            # when fewer than n_classes are available, preserve the requested
+            # fraction and report its status rather than skipping the x-value.
+            if kind == 'classification' and len(np.unique(ytrain)) < 2:
+                status = 'insufficient_classes: fewer than two training classes'
+                for part in ('Training', 'Validation'):
+                    rows.append({'Fold': fold, 'Fraction': frac,
+                                 'Partition': part, 'N_training': len(tr_sub),
+                                 'Status': status})
+                continue
+            try:
+                est = clone(pipeline)
+                est.fit(X.iloc[tr_sub].reset_index(drop=True), ytrain)
+                for part, ids, target in [('Training', tr_sub, ytrain),
+                                          ('Validation', te, yval)]:
+                    pred = est.predict(X.iloc[ids].reset_index(drop=True))
+                    rows.append({'Fold': fold, 'Fraction': frac,
+                                 'Partition': part, 'N_training': len(tr_sub),
+                                 'Status': 'ok', **_score(kind, target, pred)})
+            except (ValueError, TypeError) as e:
+                status = f'fit_failed: {str(e)[:120]}'
+                for part in ('Training', 'Validation'):
+                    rows.append({'Fold': fold, 'Fraction': frac,
+                                 'Partition': part, 'N_training': len(tr_sub),
+                                 'Status': status})
+    return pd.DataFrame(rows)
+
+
+def permutation_control(kind,X,y,metadata,results,model,base_kwargs,n_permutations=50,seed=42):
+    """Refit complete pipeline with shuffled continuous target, FIXED outer splits.
+    Only exchangeable ordinary splits supported; no groups/repeated chemistry units.
+    The p-value is conditional on the originally selected model family.
+    """
+    split_kind=str(base_kwargs.get('outer_split_strategy','random')).lower()
+    if split_kind not in ('random','y_stratified','y_equidistant','ks_holdout'):
+        raise ValueError('Permutation for grouped/predefined splits requires an exchangeability-block design; not enabled.')
+    if base_kwargs.get('split_group_columns'):
+        raise ValueError('Permutation blocked: grouped rows may not be exchangeable.')
+    runner=run_nested_regression
+    kwargs=dict(base_kwargs)
+    kwargs.update({'model_names':[model],'outer_splits_override':splits_from_results(results),'verbose':False})
+    metric=base_kwargs.get('optimize_metric', 'r2' if kind=='regression' else 'f1_macro')
+    actual=float(results['summary_mean'].loc[results['summary_mean'].Model==model,('R2_mean_oof_prediction_per_sample' if metric=='r2' and kind=='regression' else 'RMSE_mean_oof_prediction_per_sample' if metric=='rmse' and kind=='regression' else 'MAE_mean_oof_prediction_per_sample' if kind=='regression' else f'{metric}_mean_prediction')].iloc[0])
+    vals=[]
+    for i in range(n_permutations):
+        shuffled=pd.Series(np.random.default_rng(seed+i).permutation(np.asarray(y)),name=y.name)
+        res=runner(X=X,y=shuffled,metadata=metadata,**kwargs)
+        column=('R2_mean_oof_prediction_per_sample' if metric=='r2' and kind=='regression' else 'RMSE_mean_oof_prediction_per_sample' if metric=='rmse' and kind=='regression' else 'MAE_mean_oof_prediction_per_sample' if kind=='regression' else f'{metric}_mean_prediction')
+        vals.append(float(res['summary_mean'].iloc[0][column]))
+    vals=np.asarray(vals)
+    smaller=kind=='regression' and metric in ('mae','rmse')
+    p=(1+int(np.sum(vals<=actual if smaller else vals>=actual)))/(len(vals)+1)
+    return {'observed':actual,'permutations':vals,'empirical_p':p,'metric':metric,'model':model}
+
+
+def export_diagnostics(path,dummy=None,dummy_fold=None,learning=None,permutation=None,config=None):
+    """Append diagnostic sheets after the regular workflow export finishes."""
+    path=Path(path)
+    if not path.exists():return
+    with pd.ExcelWriter(path,engine='openpyxl',mode='a',if_sheet_exists='replace') as w:
+        if dummy is not None:pd.DataFrame([{'Model':'Dummy',**dummy}]).to_excel(w,'Diagnostic_Dummy',index=False)
+        if dummy_fold is not None:dummy_fold.to_excel(w,'Dummy_outer_predictions',index=False)
+        if learning is not None:learning.to_excel(w,'Diagnostic_learning_curve',index=False)
+        if permutation is not None:
+            pd.DataFrame({'Permuted_score':permutation['permutations']}).to_excel(w,'Diagnostic_permutations',index=False)
+            pd.DataFrame([{k:v for k,v in permutation.items() if k!='permutations'}]).to_excel(w,'Permutation_summary',index=False)
+        if config is not None:
+            pd.DataFrame([{'parameter':k,'value':str(v)} for k,v in config.items()]).to_excel(w,'Diagnostic_configuration',index=False)

@@ -274,6 +274,7 @@ def build_model_from_trial(
     trial: optuna.Trial,
     n_classes: int,
     random_state: int = 42,
+    max_neighbors: int = 5,
 ):
     if model_name == "LogReg":
         return LogisticRegression(
@@ -293,7 +294,7 @@ def build_model_from_trial(
         )
     if model_name == "KNN":
         return KNeighborsClassifier(
-            n_neighbors=trial.suggest_int("n_neighbors", 2, 5),
+            n_neighbors=trial.suggest_int("n_neighbors", 1 if max_neighbors < 2 else 2, min(5, max_neighbors)),
             weights=trial.suggest_categorical(
                 "weights",
                 ["uniform", "distance"],
@@ -474,6 +475,15 @@ def build_final_model_from_params(
     raise ValueError(f"Unknown model: {model_name}")
 
 
+class NonzeroSelectFromModel(SelectFromModel):
+    """Reject L1 fits that eliminate every feature."""
+    def fit(self, X, y=None, **fit_params):
+        super().fit(X, y, **fit_params)
+        if not np.any(np.asarray(self.estimator_.coef_) != 0):
+            raise ValueError("L1 feature selection produced only zero coefficients")
+        return self
+
+
 def build_feature_selector_from_trial(
     trial: optuna.Trial,
     max_features_cap: int,
@@ -496,7 +506,7 @@ def build_feature_selector_from_trial(
             ),
         )
     elif selector_name == "logreg_feature":
-        selector = SelectFromModel(
+        selector = NonzeroSelectFromModel(
             estimator=LogisticRegression(
                 penalty="l1",
                 solver="saga",
@@ -1031,7 +1041,7 @@ def train_outer_fold(
             selector, _ = build_feature_selector_from_trial(
                 trial, max_features_cap, min_features, random_state
             )
-            model = build_model_from_trial(model_name, trial, n_classes, random_state)
+            model = build_model_from_trial(model_name, trial, n_classes, random_state, max_neighbors=min(len(train_index) for train_index, _ in inner_splits))
             pipe = Pipeline([
                 ("correlation_filter", CorrelationFilter(corr_threshold)),
                 ("scaler", StandardScaler()),
@@ -1073,12 +1083,14 @@ def train_outer_fold(
             sampler=optuna.samplers.TPESampler(seed=random_state + candidate_index),
         )
         study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-        if study.best_value > -1e10:
+        if study.trials and study.best_value > -1e9:
             candidate_results.append({
                 "candidate_values": tuple(candidate),
                 "best_inner_score": float(study.best_value),
                 "best_params": dict(study.best_params),
             })
+    if not candidate_results:
+        raise RuntimeError("All hyperparameter optimization trials failed")
     best = max(candidate_results, key=lambda row: row["best_inner_score"])
     best_quantiles = list(best["candidate_values"]) if threshold_mode == "quantiles" else []
     best_thresholds = (

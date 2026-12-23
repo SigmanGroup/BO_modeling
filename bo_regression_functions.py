@@ -248,7 +248,7 @@ class SafeRFE(RFE):
             self.n_features_to_select = requested_n
 
 ### 3. Model and feature-selector factories ###
-def build_model_from_trial(model_name: str, trial: optuna.Trial, random_state: int = 42):
+def build_model_from_trial(model_name: str, trial: optuna.Trial, random_state: int = 42, max_neighbors: int = 5):
     if model_name == "MLR":
         return LinearRegression()
     if model_name == "Ridge":
@@ -280,7 +280,7 @@ def build_model_from_trial(model_name: str, trial: optuna.Trial, random_state: i
         )
     if model_name == "KNN":
         return KNeighborsRegressor(
-            n_neighbors=trial.suggest_int("n_neighbors", 1, 5),
+            n_neighbors=trial.suggest_int("n_neighbors", 1, min(5, max_neighbors)),
             weights=trial.suggest_categorical("weights", ["uniform", "distance"]),
         )
     if model_name == "RF":
@@ -382,6 +382,15 @@ def build_final_model_from_params(
     raise ValueError(f"Unknown model: {model_name}")
 
 
+class NonzeroSelectFromModel(SelectFromModel):
+    """Reject L1 fits that eliminate every feature."""
+    def fit(self, X, y=None, **fit_params):
+        super().fit(X, y, **fit_params)
+        if not np.any(np.asarray(self.estimator_.coef_) != 0):
+            raise ValueError("L1 feature selection produced only zero coefficients")
+        return self
+
+
 def build_feature_selector_from_trial(
     trial: optuna.Trial,
     max_features_cap: int,
@@ -400,7 +409,7 @@ def build_feature_selector_from_trial(
             k=trial.suggest_int("selectkbest_k", min_features, max_features_cap),
         )
     elif selector_name == "lasso_feature":
-        selector = SelectFromModel(
+        selector = NonzeroSelectFromModel(
             estimator=Lasso(
                 alpha=trial.suggest_float("alpha_feature", 1e-3, 100, log=True),
                 max_iter=50000,
@@ -830,6 +839,7 @@ def train_outer_fold(
             model_name,
             trial,
             random_state=random_state,
+            max_neighbors=min(len(train_index) for train_index, _ in inner_splits),
         )
 
         pipe = Pipeline(
@@ -888,6 +898,8 @@ def train_outer_fold(
         show_progress_bar=False,
     )
 
+    if not study.trials or study.best_value <= -1e9:
+        raise RuntimeError("All hyperparameter optimization trials failed")
     best_params = study.best_params
     best_selector_name = best_params["feature_selector"]
     fixed_trial = optuna.trial.FixedTrial(best_params)

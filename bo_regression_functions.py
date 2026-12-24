@@ -382,12 +382,16 @@ def build_final_model_from_params(
     raise ValueError(f"Unknown model: {model_name}")
 
 
+class NoFeaturesSelectedError(ValueError):
+    """The L1 selector eliminated every descriptor."""
+
+
 class NonzeroSelectFromModel(SelectFromModel):
     """Reject L1 fits that eliminate every feature."""
     def fit(self, X, y=None, **fit_params):
         super().fit(X, y, **fit_params)
         if not np.any(np.asarray(self.estimator_.coef_) != 0):
-            raise ValueError("L1 feature selection produced only zero coefficients")
+            raise NoFeaturesSelectedError("L1 feature selection produced only zero coefficients")
         return self
 
 
@@ -900,33 +904,32 @@ def train_outer_fold(
 
     if not study.trials or study.best_value <= -1e9:
         raise RuntimeError("All hyperparameter optimization trials failed")
-    best_params = study.best_params
-    best_selector_name = best_params["feature_selector"]
-    fixed_trial = optuna.trial.FixedTrial(best_params)
-
-    final_selector, _ = build_feature_selector_from_trial(
-        fixed_trial,
-        max_features_cap=max_features_cap,
-        min_features=min_features,
-        random_state=random_state,
+    valid_trials = sorted(
+        (t for t in study.trials if t.value is not None and np.isfinite(t.value) and t.value > -1e9),
+        key=lambda t: t.value, reverse=True,
     )
-    final_model = build_final_model_from_params(
-        model_name,
-        best_params,
-        random_state=random_state,
-    )
-
-    final_pipe = Pipeline(
-        [
+    for candidate in valid_trials:
+        best_params = dict(candidate.params)
+        best_selector_name = best_params["feature_selector"]
+        fixed_trial = optuna.trial.FixedTrial(best_params)
+        final_selector, _ = build_feature_selector_from_trial(
+            fixed_trial, max_features_cap=max_features_cap,
+            min_features=min_features, random_state=random_state,
+        )
+        final_model = build_final_model_from_params(model_name, best_params, random_state=random_state)
+        final_pipe = Pipeline([
             ("correlation_filter", CorrelationFilter(corr_threshold)),
             ("scaler", StandardScaler()),
             ("selector", final_selector),
             ("model", final_model),
-        ]
-    )
-    # After Optuna chooses the best trial, refit that complete pipeline on all
-    # observations available in the current outer-training fold.
-    final_pipe.fit(X_train_outer, y_train_outer)
+        ])
+        try:
+            final_pipe.fit(X_train_outer, y_train_outer)
+        except NoFeaturesSelectedError:
+            continue
+        break
+    else:
+        raise RuntimeError("No valid trial could be refitted: all L1 selectors eliminated every descriptor")
 
     prediction_train = final_pipe.predict(X_train_outer)
     prediction_test = final_pipe.predict(X_test_outer)

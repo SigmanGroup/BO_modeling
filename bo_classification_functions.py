@@ -475,12 +475,16 @@ def build_final_model_from_params(
     raise ValueError(f"Unknown model: {model_name}")
 
 
+class NoFeaturesSelectedError(ValueError):
+    """The L1 selector eliminated every descriptor."""
+
+
 class NonzeroSelectFromModel(SelectFromModel):
     """Reject L1 fits that eliminate every feature."""
     def fit(self, X, y=None, **fit_params):
         super().fit(X, y, **fit_params)
         if not np.any(np.asarray(self.estimator_.coef_) != 0):
-            raise ValueError("L1 feature selection produced only zero coefficients")
+            raise NoFeaturesSelectedError("L1 feature selection produced only zero coefficients")
         return self
 
 
@@ -1083,38 +1087,44 @@ def train_outer_fold(
             sampler=optuna.samplers.TPESampler(seed=random_state + candidate_index),
         )
         study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-        if study.trials and study.best_value > -1e9:
-            candidate_results.append({
-                "candidate_values": tuple(candidate),
-                "best_inner_score": float(study.best_value),
-                "best_params": dict(study.best_params),
-            })
+        for trial_result in study.trials:
+            if trial_result.value is not None and np.isfinite(trial_result.value) and trial_result.value > -1e9:
+                candidate_results.append({
+                    "candidate_values": tuple(candidate),
+                    "best_inner_score": float(trial_result.value),
+                    "best_params": dict(trial_result.params),
+                })
     if not candidate_results:
         raise RuntimeError("All hyperparameter optimization trials failed")
-    best = max(candidate_results, key=lambda row: row["best_inner_score"])
-    best_quantiles = list(best["candidate_values"]) if threshold_mode == "quantiles" else []
-    best_thresholds = (
-        list(best["candidate_values"]) if threshold_mode == "fixed-grid"
-        else [float(y_train_cont_outer.quantile(q)) for q in best_quantiles]
-    )
-    y_train = classes_from_thresholds(y_train_cont_outer, best_thresholds)
-    y_test = classes_from_thresholds(y_test_cont_outer, best_thresholds)
-    fixed_trial = optuna.trial.FixedTrial(best["best_params"])
-    final_selector, selector_name = build_feature_selector_from_trial(
-        fixed_trial, max_features_cap, min_features, random_state
-    )
-    final_model = build_final_model_from_params(
-        model_name, best["best_params"], n_classes, random_state
-    )
-    final_pipe = Pipeline([
-        ("correlation_filter", CorrelationFilter(corr_threshold)),
-        ("scaler", StandardScaler()),
-        ("selector", final_selector),
-        ("model", final_model),
-    ])
-    # After Optuna chooses the best trial, refit that complete pipeline on all
-    # observations available in the current outer-training fold.
-    final_pipe.fit(X_train_outer, y_train)
+    for best in sorted(candidate_results, key=lambda row: row["best_inner_score"], reverse=True):
+        best_quantiles = list(best["candidate_values"]) if threshold_mode == "quantiles" else []
+        best_thresholds = (
+            list(best["candidate_values"]) if threshold_mode == "fixed-grid"
+            else [float(y_train_cont_outer.quantile(q)) for q in best_quantiles]
+        )
+        y_train = classes_from_thresholds(y_train_cont_outer, best_thresholds)
+        y_test = classes_from_thresholds(y_test_cont_outer, best_thresholds)
+        fixed_trial = optuna.trial.FixedTrial(best["best_params"])
+        final_selector, selector_name = build_feature_selector_from_trial(
+            fixed_trial, max_features_cap, min_features, random_state
+        )
+        final_model = build_final_model_from_params(
+            model_name, best["best_params"], n_classes, random_state
+        )
+        final_pipe = Pipeline([
+            ("correlation_filter", CorrelationFilter(corr_threshold)),
+            ("scaler", StandardScaler()),
+            ("selector", final_selector),
+            ("model", final_model),
+        ])
+        try:
+            final_pipe.fit(X_train_outer, y_train)
+        except NoFeaturesSelectedError:
+            continue
+        break
+    else:
+        raise RuntimeError("No valid trial could be refitted: all L1 selectors eliminated every descriptor")
+
     pred_train = final_pipe.predict(X_train_outer)
     pred_test = final_pipe.predict(X_test_outer)
     proba_train = get_model_probabilities(final_pipe, X_train_outer, n_classes)
